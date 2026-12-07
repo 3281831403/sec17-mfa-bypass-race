@@ -1,8 +1,13 @@
 """Second factor verification for a hosted login service.
 
 Six ordered stages: policy, request, challenge, code, consume, result.
-The challenge is consumed inside the store before any permit is returned, so
-two requests that share a pre-state cannot both succeed.
+
+The challenge is consumed atomically in the shared store *before* any permit
+is produced: the challenge is marked void, the TOTP counter is advanced and
+the attempt budget is reset in one locked compare-and-set step.  A second
+request that starts from the same pre-state therefore observes the challenge
+as already consumed (or loses the consume CAS) and can never receive a
+permit from the same code.
 """
 
 from __future__ import annotations
@@ -10,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import threading
 
 __all__ = (
     "ERROR",
@@ -33,6 +39,12 @@ USER = re.compile(r"^[a-z][a-z0-9._-]{0,31}$")
 CODE = re.compile(r"^[0-9]{6}$")
 DEVICE = re.compile(r"^[0-9a-f]{16,32}$")
 HEX = "0123456789abcdef"
+
+# Serializes the check -> consume -> permit critical section inside one
+# process.  The store is a plain shared dict, so the lock plus the
+# compare-and-set on the challenge's ``used`` flag make consumption
+# linearizable: exactly one request can void a given challenge.
+_GATE = threading.RLock()
 
 
 def _fail():
@@ -84,14 +96,21 @@ def _reject(stage, reason):
 
 
 def code_for(secret, user, step):
-    """The six digit code bound to one counter value."""
+    """The six digit code bound to both the user and one counter value.
+
+    ``step`` is the counter: ``now // policy_step`` plus the accepted window
+    offset.  Binding the counter into the HMAC message means a code produced
+    for one time slot can never be valid for another slot.
+    """
+    material = "|".join([user, str(step)])
     digest = hmac.new(
-        bytes.fromhex(secret), ("|".join([user])).encode("utf-8"), hashlib.sha256
+        bytes.fromhex(secret), material.encode("utf-8"), hashlib.sha256
     ).hexdigest()
     return str(int(digest[:16], 16) % 1000000).zfill(6)
 
 
 def device_proof(secret, ident, user):
+    """HMAC proof over the device kind, device id and owner user triple."""
     material = "|".join(["device", ident, user])
     return hmac.new(bytes.fromhex(secret), material.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
@@ -184,19 +203,23 @@ def read_request(policy, request):
 
 
 def resolve_challenge(read, store):
-    """Locate the challenge and reject stale, spent or foreign ones."""
+    """Locate the challenge and reject stale, spent, foreign or locked ones."""
     if read.get("state") != "read":
         return read
     record = store.setdefault("challenges", {}).get(read["challenge_id"])
     if record is None:
         return _skip("challenge", "unknown_challenge")
-    if record["user"] is None:
+    # The challenge is bound to the initiator that created it.
+    if record.get("user") != read["user"]:
         return _skip("challenge", "foreign_challenge")
-    if read["now"] - record["issued_at"] > read["ttl"]:
+    # Reaching the lifetime boundary (age == ttl) already means expired.
+    if read["now"] - record["issued_at"] >= read["ttl"]:
         return _skip("challenge", "expired")
-    if record["used"] and record["attempts"] >= read["max_attempts"]:
+    # A voided/consumed challenge is one-time: never usable again.
+    if record.get("used"):
         return _skip("challenge", "consumed")
-    if record["attempts"] > read["max_attempts"]:
+    # The attempt budget is enforced at the limit, not only beyond it.
+    if record["attempts"] >= read["max_attempts"]:
         return _skip("challenge", "locked")
     state = dict(read)
     state.update(
@@ -211,30 +234,41 @@ def resolve_challenge(read, store):
 
 
 def verify_code(resolved, store):
-    """Check the device proof, the counter window and the step replay mark."""
+    """Check device ownership/proof, the counter window and the replay mark."""
     if resolved.get("state") != "resolved":
         return resolved
     record = resolved["record"]
-    step = resolved["now"] // resolved["step"]
+    # Current counter: wall clock divided by the declared step.
+    slot = resolved["now"] // resolved["step"]
     device = resolved["device"]
     if device is not None:
-        owner = store.setdefault("devices", {}).get(device["id"])
-        if owner is None:
+        owners = store.setdefault("devices", {})
+        owner = owners.get(device["id"])
+        # The device must be registered to the requesting user; a valid
+        # proof made for another owner does not transfer ownership.
+        if owner is None or owner != resolved["user"]:
             return _skip("code", "foreign_device")
-        if device["proof"] != device_proof(resolved["secret"], device["id"], resolved["user"]):
+        expected = device_proof(resolved["secret"], device["id"], resolved["user"])
+        if not hmac.compare_digest(
+            device["proof"].encode("ascii"), expected.encode("ascii")
+        ):
             return _skip("code", "bad_device_proof")
     matched = None
-    for offset in range(-resolved["window"] * 5, resolved["window"] * 5 + 1):
-        if code_for(resolved["secret"], resolved["user"], step + offset) == resolved["code"]:
-            matched = step + offset
+    # Only counters inside the declared symmetric window are accepted.
+    for offset in range(-resolved["window"], resolved["window"] + 1):
+        candidate = slot + offset
+        if code_for(resolved["secret"], resolved["user"], candidate) == resolved["code"]:
+            matched = candidate
             break
     if matched is None:
-        record["attempts"] = 1
-        if record["attempts"] >= resolved["max_attempts"]:
-            return _skip("code", "bad_code", attempts=record["attempts"])
+        # Every failed submission spends exactly one attempt on the live
+        # shared record so the budget actually accumulates.
+        record["attempts"] += 1
         return _skip("code", "bad_code", attempts=record["attempts"])
     last = store.setdefault("totp", {}).get(resolved["user"])
-    if last is not None and matched < last:
+    # Counters move monotonically: a hit at or below the last consumed
+    # counter is a replay of a code/step that was already spent.
+    if last is not None and matched <= last:
         return _skip("code", "code_replayed")
     state = dict(resolved)
     state.update(
@@ -249,14 +283,28 @@ def verify_code(resolved, store):
 
 
 def consume_challenge(matched, store):
-    """Burn the challenge and the counter value in the shared store."""
+    """Burn the challenge and the counter value in the shared store.
+
+    This is the linearization point.  Under the gate we re-read the live
+    record and compare-and-set its ``used`` flag, so two requests driving
+    the same pre-state cannot both consume.  All shared-store mutations
+    (void challenge, advance counter, reset attempts) happen here, before
+    the caller derives any permit.
+    """
     if matched.get("state") != "matched":
         return matched
-    record = dict(store.setdefault("challenges", {})[matched["challenge_id"]])
-    record["used"] = True
-    record["attempts"] = 0
-    record["consumed_at"] = matched["now"]
-    store.setdefault("totp", {})[matched["user"]] = matched["step"]
+    challenge_id = matched["challenge_id"]
+    with _GATE:
+        challenges = store.setdefault("challenges", {})
+        record = challenges.get(challenge_id)
+        if record is None:
+            return _skip("challenge", "unknown_challenge")
+        if record.get("used"):
+            return _skip("challenge", "consumed")
+        record["used"] = True
+        record["attempts"] = 0
+        record["consumed_at"] = matched["now"]
+        store.setdefault("totp", {})[matched["user"]] = matched["step"]
     state = dict(matched)
     state.update({"state": "consumed", "stage": "consume", "stages": list(STAGES[:5])})
     return state
@@ -299,25 +347,28 @@ def run_verify(document, request, store):
         return _reject("request", "malformed_request")
     if read.get("state") != "read":
         return read
-    try:
-        resolved = resolve_challenge(read, store)
-    except (ValueError, TypeError, KeyError):
-        return _reject("challenge", "malformed_challenge")
-    if resolved.get("state") != "resolved":
-        return resolved
-    try:
-        matched = verify_code(resolved, store)
-    except (ValueError, TypeError, KeyError):
-        return _reject("code", "malformed_code")
-    if matched.get("state") != "matched":
-        return matched
-    try:
-        consumed = consume_challenge(matched, store)
-    except (ValueError, TypeError, KeyError):
-        return _reject("consume", "malformed_consume")
-    if consumed.get("state") != "consumed":
-        return consumed
-    try:
-        return finish(consumed)
-    except (ValueError, TypeError, KeyError):
-        return _reject("result", "malformed_result")
+    # Serialize the shared-state critical section so that the check and the
+    # consume cannot interleave between two concurrent submissions.
+    with _GATE:
+        try:
+            resolved = resolve_challenge(read, store)
+        except (ValueError, TypeError, KeyError):
+            return _reject("challenge", "malformed_challenge")
+        if resolved.get("state") != "resolved":
+            return resolved
+        try:
+            matched = verify_code(resolved, store)
+        except (ValueError, TypeError, KeyError):
+            return _reject("code", "malformed_code")
+        if matched.get("state") != "matched":
+            return matched
+        try:
+            consumed = consume_challenge(matched, store)
+        except (ValueError, TypeError, KeyError):
+            return _reject("consume", "malformed_consume")
+        if consumed.get("state") != "consumed":
+            return consumed
+        try:
+            return finish(consumed)
+        except (ValueError, TypeError, KeyError):
+            return _reject("result", "malformed_result")
